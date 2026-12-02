@@ -14,6 +14,7 @@ from typing import Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from urllib.parse import parse_qsl
 from sqlalchemy.orm import Session
 
 from database import SessionLocal, get_db
@@ -782,6 +783,33 @@ def _haulmer_pagada(datos: dict):
         _mark_paid(referencia, order_id=orden_id, order_number=numero, proveedor="haulmer")
 
 
+def _campos_del_aviso(cuerpo: bytes) -> dict:
+    """Los campos de un aviso de Haulmer, con los acentos intactos.
+
+    Aquí no se usa `request.form()` por un motivo que costó un pago real:
+    Starlette descodifica los cuerpos `x-www-form-urlencoded` como latin-1
+    (`parse_qsl(..., encoding="latin-1")`), así que `Transacci%C3%B3n` llegaba
+    como `TransacciÃ³n`. Haulmer firma sobre `Transacción`, y al rehacer el
+    HMAC con el texto estropeado no cuadraba ni una vez:
+
+        con el texto como lo entrega Starlette   53e2da9de266…   ✗
+        con el texto reparado a UTF-8            41fbc6ff2ef6…   ✓  (la suya)
+
+    El cliente pagó 51.794 CLP, Haulmer avisó once veces, se rechazaron las
+    once, y la orden se quedó en «pendiente de pago». Cualquier aviso con una
+    tilde, una ñ o un acento en `x_message` caía igual, que es la mayoría:
+    sus mensajes van en castellano.
+
+    Así que el cuerpo se lee crudo y se descodifica como UTF-8, que es lo que
+    manda. Si algún día llegara en latin-1 de verdad, `replace` evita la
+    excepción y la firma simplemente no cuadrará, que es el camino seguro.
+    """
+    texto = cuerpo.decode("utf-8", "replace")
+    return {
+        k: v for k, v in parse_qsl(texto, keep_blank_values=True, encoding="utf-8")
+    }
+
+
 def _haulmer_aviso_rechazado(datos: dict, motivo: str):
     """Deja rastro de un aviso que no se pudo verificar, y avisa.
 
@@ -853,17 +881,16 @@ async def haulmer_webhook(request: Request):
     El cuerpo viene como formulario (`application/x-www-form-urlencoded`), no
     como JSON.
     """
-    try:
-        formulario = await request.form()
-        datos = {k: v for k, v in formulario.items() if isinstance(v, str)}
-    except Exception:
-        datos = {}
+    crudo = await request.body() or b""
+
+    datos = _campos_del_aviso(crudo)
 
     if not datos:
         # Por si algún día lo mandan en JSON: se acepta el cuerpo igualmente y
-        # la firma se comprueba igual.
+        # la firma se comprueba igual. JSON ya trae su codificación definida,
+        # así que aquí no hay nada que reparar.
         try:
-            cuerpo = json.loads(await request.body() or b"{}")
+            cuerpo = json.loads(crudo or b"{}")
             if isinstance(cuerpo, dict):
                 datos = {k: v for k, v in cuerpo.items() if isinstance(v, str)}
         except ValueError:
