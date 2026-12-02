@@ -782,6 +782,64 @@ def _haulmer_pagada(datos: dict):
         _mark_paid(referencia, order_id=orden_id, order_number=numero, proveedor="haulmer")
 
 
+def _haulmer_aviso_rechazado(datos: dict, motivo: str):
+    """Deja rastro de un aviso que no se pudo verificar, y avisa.
+
+    Se rechaza igual —marcar una orden como pagada sin comprobar la firma es
+    dejar que cualquiera lo haga con un POST— pero no se pierde en silencio.
+
+    Hubo un cobro real por el que pasó esto: el cliente pagó 50 USD, Haulmer
+    mandó el aviso seis veces en seis minutos, la firma no cuadró las seis, y
+    lo único que quedó fue una línea en el registro del servidor. La orden se
+    quedó en «pendiente de pago» con el dinero ya cobrado, y nadie se enteró
+    hasta que el cliente lo dijo.
+
+    Así que lo que llegó se guarda en la fila del cobro, donde el panel lo
+    puede leer, y se le avisa al admin dueño de la orden. El valor de la firma
+    recibida se recorta: no sirve de nada entero y es material de credencial.
+    """
+    from models.haulmer_charge import HaulmerCharge
+
+    referencia = (datos.get("x_reference") or "").strip()
+
+    # Lo que llegó, en claro menos la firma. Son los campos del propio aviso
+    # —referencia, resultado, monto— y es justo lo que hace falta para saber
+    # por qué no cuadra el cálculo.
+    visible = {k: v for k, v in sorted(datos.items()) if k != "x_signature"}
+    firma = (datos.get("x_signature") or "")[:12]
+    log.error("[haulmer] aviso RECHAZADO (%s) ref=%r firma=%s… campos=%s",
+              motivo, referencia[:60], firma, visible)
+
+    if not referencia:
+        return
+
+    db = SessionLocal()
+    try:
+        cobro = db.query(HaulmerCharge).filter(
+            HaulmerCharge.reference == referencia).first()
+        if not cobro:
+            return
+        # El estado NO se toca: puede ser un pago de verdad, y ponerlo en
+        # «fallido» sería afirmar algo que no se sabe.
+        cobro.last_message = f"AVISO RECHAZADO ({motivo}): {visible}"[:400]
+        db.commit()
+
+        orden = db.query(Order).filter(Order.id == cobro.order_id).first()
+        if not orden:
+            return
+        from services.notification_service import notify_owning_admin
+        notify_owning_admin(
+            db, orden, "payment_warning",
+            f"Aviso de pago sin verificar: {orden.order_number}",
+            f"Haulmer avisó de un cobro de {int(cobro.amount_clp or 0):,} CLP y la firma no "
+            f"cuadró ({motivo}). La orden sigue sin pagar. Revísalo antes de que el cliente "
+            f"lo reclame.".replace(",", "."))
+    except Exception:
+        log.exception("[haulmer] no se pudo anotar el aviso rechazado de %r", referencia[:60])
+    finally:
+        db.close()
+
+
 @router.post("/haulmer/webhook")
 async def haulmer_webhook(request: Request):
     """Recibe el aviso de Haulmer.
@@ -816,8 +874,7 @@ async def haulmer_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Aviso ilegible")
 
     if not haulmer_service.verificar_firma(datos):
-        log.error("[haulmer] FIRMA INVÁLIDA en el aviso de %r — se rechaza",
-                  (datos.get("x_reference") or "")[:60])
+        await run_in_threadpool(_haulmer_aviso_rechazado, datos, "firma inválida")
         raise HTTPException(status_code=400, detail="Firma inválida")
 
     cuenta = (datos.get("x_account_id") or "").strip()
