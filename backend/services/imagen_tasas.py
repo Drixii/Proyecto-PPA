@@ -964,15 +964,18 @@ def _a_mp4(programa: str, ruta: str, capa: Image.Image,
                     break
                 proceso.stdin.write(cuadro.tobytes())
                 escritos += 1
+        # Cerrar la entrada a mano y esperar, en vez de `communicate`: ese
+        # vuelve a cerrar stdin y revienta con "flush of closed file".
         proceso.stdin.close()
-        _, fallo = proceso.communicate(timeout=180)
+        fallo = proceso.stderr.read()      # con -loglevel error cabe de sobra
+        proceso.wait(timeout=180)
         if proceso.returncode != 0:
             raise RuntimeError((fallo or b"").decode("utf-8", "replace")[:300] or "ffmpeg fallo")
         with open(salida.name, "rb") as f:
             return f.read()
     except BrokenPipeError:
         # ffmpeg se murio a mitad: su error dice por que, el nuestro no.
-        _, fallo = proceso.communicate()
+        fallo = proceso.stderr.read()
         raise RuntimeError((fallo or b"").decode("utf-8", "replace")[:300] or "ffmpeg fallo")
     finally:
         if proceso.poll() is None:
