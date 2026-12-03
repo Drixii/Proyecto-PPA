@@ -15,3 +15,7 @@ pillow-heif==0.21.0
 pg8000==1.31.2
 stripe==11.1.0
 pywebpush==2.0.3
+# Trae su propio binario de ffmpeg: con el se arma el video del cartel de
+# tasas cuando el fondo subido es un GIF animado. Si la maquina ya tuviera
+# ffmpeg del sistema, se usa ese y este queda de reserva.
+imageio-ffmpeg==0.5.1

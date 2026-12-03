@@ -1736,6 +1736,7 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
   const [url, setUrl] = useState(null)
   const [fondoUrl, setFondoUrl] = useState(null)
   const [cargando, setCargando] = useState(false)
+  const [bajandoVideo, setBajandoVideo] = useState(false)
   const [subiendo, setSubiendo] = useState(false)
   // Porcentaje de la subida en curso, de 0 a 100.
   const [progreso, setProgreso] = useState(0)
@@ -1830,6 +1831,31 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
     } catch (e) {
       setError(await detalleDeError(e, 'No se pudo generar la imagen'))
     } finally { setCargando(false) }
+  }
+
+  // Si la imagen activa se subió animada (un GIF), el mismo cartel se puede
+  // bajar en vídeo: el servidor pega la tabla de tasas sobre cada fotograma.
+  // Sale en MP4, que es lo que WhatsApp e Instagram aceptan sin convertir.
+  const animada = !!(editor?.fondos || []).find(f => f.activa)?.animada
+  const bajarVideo = async () => {
+    if (!origen) return
+    setBajandoVideo(true); setError('')
+    try {
+      const r = await api.get('/admin/commissions/imagen/video', {
+        params: { from_country: origen.name, sentido }, responseType: 'blob',
+      })
+      // El servidor cae a GIF si la máquina no tiene ffmpeg, así que la
+      // extensión se saca de lo que ha llegado y no se da por hecha.
+      const ext = (r.data?.type || '').includes('gif') ? 'gif' : 'mp4'
+      const enlace = document.createElement('a')
+      enlace.href = URL.createObjectURL(r.data)
+      enlace.download = `tasas-${origen?.name || 'origen'}.${ext}`
+      enlace.click()
+      URL.revokeObjectURL(enlace.href)
+      aviso(ext === 'mp4' ? 'Vídeo descargado' : 'GIF descargado')
+    } catch (e) {
+      setError(await detalleDeError(e, 'No se pudo armar el vídeo'))
+    } finally { setBajandoVideo(false) }
   }
 
   // `aDonde` es el id de la categoría que recibe la imagen, o 'nueva' para
@@ -2070,7 +2096,8 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
       <p style={{ margin: '0 0 12px', fontSize: 11.5, color: '#64748b', lineHeight: 1.6 }}>
         Sube la imagen del país con su fondo y sus letras ya puestas, y coloca
         encima el bloque de países y tasas arrastrándolo. Sin imagen subida se
-        genera la versión automática.
+        genera la versión automática. Si subes un GIF animado aparece además el
+        botón de descargar vídeo, con las tasas puestas encima del movimiento.
       </p>
 
 
@@ -2378,6 +2405,20 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
               }}>
               {cargando ? 'Generando…' : 'Generar imagen'}
             </button>
+            {/* Solo con fondo animado: sin movimiento, el vídeo sería la misma
+                imagen quieta y no tendría ninguna gracia. */}
+            {animada && (
+              <button onClick={bajarVideo} disabled={bajandoVideo || !origen}
+                title="El cartel en movimiento, con las tasas encima"
+                style={{
+                  padding: '11px 22px', borderRadius: 11, border: 'none',
+                  fontSize: 13, fontWeight: 700, color: '#fff',
+                  cursor: bajandoVideo ? 'wait' : 'pointer',
+                  background: 'linear-gradient(135deg,#a855f7,#6d28d9)',
+                }}>
+                {bajandoVideo ? 'Armando vídeo…' : 'Descargar vídeo'}
+              </button>
+            )}
             <EnlaceCalculadora />
           </div>
         </>

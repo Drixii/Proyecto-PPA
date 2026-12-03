@@ -2433,6 +2433,45 @@ def imagen_de_tasas(
                     headers={"Cache-Control": "no-store"})
 
 
+# def (no async): codificar el vídeo es bloqueante y tarda segundos. En async
+# def congelaría el event loop y con él todas las demás peticiones.
+@router.get("/commissions/imagen/video")
+def video_de_tasas(
+    from_country: str,
+    sentido: str = "envia",
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_super_admin),
+):
+    """El mismo cartel, en movimiento, si el fondo activo se subió animado.
+
+    Sale en MP4 con la tabla de tasas pegada sobre cada fotograma. Si la
+    máquina no tuviera ffmpeg se cae a GIF, y por eso la respuesta dice de qué
+    tipo es en vez de darlo por hecho.
+    """
+    from fastapi.responses import Response
+    from services import imagen_tasas
+
+    pais = _pais_del_cartel(db, from_country, sentido)
+    filas = _filas_de_tasas(db, pais, sentido)
+    datos = {"name": pais.name, "iso2": pais.iso2 or "", "currency": pais.currency}
+    try:
+        cuerpo, ext = imagen_tasas.generar_video(
+            datos, filas, _posicion_guardada(db, pais.iso2, sentido), sentido)
+    except ValueError as e:
+        # Falta el fondo animado o el GIF no se puede leer: es algo que el
+        # super-admin puede arreglar subiendo otro, así que se le dice.
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        log.exception("[tasas] no se pudo armar el vídeo de %s", pais.name)
+        raise HTTPException(status_code=500, detail="No se pudo armar el vídeo")
+
+    tipo = "video/mp4" if ext == "mp4" else "image/gif"
+    return Response(content=cuerpo, media_type=tipo, headers={
+        "Cache-Control": "no-store",
+        "Content-Disposition": f'attachment; filename="tasas-{pais.iso2 or "cartel"}.{ext}"',
+    })
+
+
 @router.get("/commissions/imagen/editor", response_model=dict)
 def editor_de_imagen(
     from_country: str,
@@ -2522,17 +2561,21 @@ def subir_fondo(
     if not pais.iso2:
         raise HTTPException(status_code=400, detail=f"{pais.name} no tiene código de país")
 
-    permitidas = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
+    permitidas = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".gif"}
     ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in permitidas:
         raise HTTPException(
             status_code=400,
-            detail="Ese tipo de archivo no sirve. Acepta JPG, PNG, WEBP o HEIC.",
+            detail="Ese tipo de archivo no sirve. Acepta JPG, PNG, GIF, WEBP o HEIC.",
         )
 
     datos = file.file.read()
-    if len(datos) > 12 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="La imagen pesa más de 12 MB")
+    # Un GIF animado pesa mucho más que una foto quieta, y el tope de 12 MB
+    # dejaba fuera casi cualquiera. Se guarda tal cual —de él sale el vídeo—,
+    # así que el límite va por el tipo de archivo.
+    tope = 40 if ext in (".gif", ".webp") else 12
+    if len(datos) > tope * 1024 * 1024:
+        raise HTTPException(status_code=400, detail=f"La imagen pesa más de {tope} MB")
     try:
         entrada = guardar_fondo(pais.iso2, datos, sentido, titulo or "", fondo_id)
     except Exception:
