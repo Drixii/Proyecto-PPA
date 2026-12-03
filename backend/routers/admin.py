@@ -2485,7 +2485,8 @@ def editor_de_imagen(
     arrastra en pantalla sea lo mismo que va a salir.
     """
     from services.imagen_tasas import (
-        ANCHO_FINAL, ALTO_FINAL, abrevia, formatea_tasa, listar_fondos, ruta_fondo,
+        ANCHO, ALTO, ANCHO_FINAL, ALTO_FINAL, abrevia, formatea_tasa,
+        listar_fondos, ruta_fondo,
     )
 
     pais = _pais_del_cartel(db, from_country, sentido)
@@ -2493,6 +2494,12 @@ def editor_de_imagen(
         "success": True,
         "data": {
             "lienzo": {"ancho": ANCHO_FINAL, "alto": ALTO_FINAL},
+            # El tamaño exacto al que conviene subir la imagen. No es el del
+            # lienzo: el cartel se dibuja al doble y se guarda al doble, así
+            # que una imagen de 560x827 se tendría que ampliar y saldría
+            # blanda. Lo manda el servidor para que no haya dos sitios
+            # diciendo la medida y un día no coincidan.
+            "subida": {"ancho": ANCHO, "alto": ALTO},
             "tiene_fondo": bool(ruta_fondo(pais.iso2 or "", sentido)),
             # Las imágenes guardadas de este país: la normal, la de fiestas
             # patrias, la del Cyber... y cuál está en uso.

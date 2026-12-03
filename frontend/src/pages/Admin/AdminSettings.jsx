@@ -1770,6 +1770,9 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
   })
 
   const lienzo = editor?.lienzo || { ancho: 560, alto: 827 }
+  // El tamaño al que conviene subir la imagen: el doble del lienzo, porque el
+  // cartel se dibuja y se guarda al doble. Lo dice el servidor.
+  const subida = editor?.subida || { ancho: lienzo.ancho * 2, alto: lienzo.alto * 2 }
   const filas = editor?.filas || []
   const posicion = pos || editor?.posicion || { x: 110, y: 215, ancho: 340, alto: 550, letra: 100, negrita: true }
 
@@ -2266,6 +2269,32 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
           </button>
         )}
         </div>
+      </div>
+
+      {/* Justo encima de la imagen, y también cuando todavía no hay ninguna:
+          es antes de subirla cuando hace falta saber la medida. Va en grande
+          porque se lee de pasada mientras se prepara el arte en otro sitio. */}
+      <div style={{
+        maxWidth: 340, marginBottom: 10, padding: '10px 14px', borderRadius: 12,
+        background: 'rgba(56,189,248,.07)', border: '1px solid rgba(56,189,248,.28)',
+      }}>
+        <p style={{
+          margin: 0, fontSize: 10.5, fontWeight: 800, color: '#7dd3fc',
+          textTransform: 'uppercase', letterSpacing: '.07em',
+        }}>
+          Medidas de imagen
+        </p>
+        <p style={{
+          margin: '3px 0 0', fontSize: 19, fontWeight: 800, color: '#eaf2ff',
+          letterSpacing: '.01em',
+        }}>
+          {subida.ancho} × {subida.alto} px
+        </p>
+        <p style={{ margin: '4px 0 0', fontSize: 11, color: '#8aa0cc', lineHeight: 1.55 }}>
+          Vertical, proporción {lienzo.ancho} × {lienzo.alto}. En ese tamaño exacto
+          encaja sin recortes. Más grande se recorta por los lados; más pequeña
+          se amplía y pierde nitidez.
+        </p>
       </div>
 
       {editor?.tiene_fondo && (
