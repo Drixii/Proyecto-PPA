@@ -936,7 +936,11 @@ def _comprimir_animado(programa: str, datos: bytes, destino: str, fps: float) ->
             "-i", entrada.name,
             # H.264 no admite lados impares y un GIF puede traerlos.
             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-r", f"{fps:.3f}",
-            "-an", "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+            # veryfast y no medium: medido con un GIF de 150 cuadros a
+            # 1120x1654, medium tardaba 16 s y dejaba 4,95 MB, y veryfast
+            # tarda 6,6 s y deja 4,79. Diez segundos de espera en la subida
+            # por 160 KB no valen la pena.
+            "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             destino,
         ]
