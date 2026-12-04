@@ -1815,6 +1815,10 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
   const aviso = (texto) => { setMensaje(texto); setTimeout(() => setMensaje(''), 4000) }
 
   const detalleDeError = async (e, porDefecto) => {
+    // Un 413 lo corta nginx antes de llegar al backend, así que no trae
+    // ningún detalle que leer: sin esto salía el mensaje genérico y parecía
+    // que la imagen estaba mal cuando lo único que pasa es que pesa.
+    if (e.response?.status === 413) return 'El archivo pesa demasiado: el tope del servidor son 45 MB'
     let detalle = porDefecto
     try {
       const cuerpo = e.response?.data
