@@ -19,12 +19,15 @@ la tabla se dibuja una vez y se pega sobre cada fotograma. Ver `generar_video`.
 """
 import io
 import json
+import logging
 import os
 import uuid
 from datetime import datetime
 
 import httpx
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+
+log = logging.getLogger("ppa")
 
 ASSETS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
 FUENTES = os.path.join(ASSETS, "fonts")
@@ -618,7 +621,7 @@ def listar_fondos(iso2: str, sentido: str = "envia") -> list:
     # guarda, asi que una imagen subida antes de que esto existiera tampoco
     # miente: si no hay fichero animado, no lo esta.
     return [
-        {**f, "animada": os.path.exists(_ruta_gif(clave, f["id"]))}
+        {**f, "animada": bool(_ruta_anim(clave, f["id"]))}
         for f in lista if os.path.exists(_ruta_de(clave, f["id"]))
     ]
 
@@ -627,15 +630,31 @@ def _ruta_de(clave: str, ident: str) -> str:
     return os.path.join(_carpeta(clave), f"{ident}.jpg")
 
 
-def _ruta_gif(clave: str, ident: str) -> str:
-    """El original animado, cuando lo que se subio se movia.
+# El movimiento se guarda en uno de estos dos, nunca en los dos a la vez:
+#
+# - .mp4, que es lo normal. El GIF que se sube se recodifica en H.264 nada mas
+#   llegar: un GIF de 15 MB se queda en uno o dos, con la misma pinta o mejor,
+#   porque un GIF solo tiene 256 colores y eso es su techo. Se guarda al
+#   tamano original, sin recortar: lo que se ahorra es el formato, no pixeles.
+# - .gif, cuando la maquina no tiene ffmpeg y no hay con que recodificar, y en
+#   los que se subieron antes de que esto existiera. Se siguen leyendo igual.
 
-    Va ADEMAS del .jpg, no en su lugar: el editor, la vista previa y el cartel
-    en PNG siguen trabajando con el primer fotograma quieto, y esto solo se
-    abre al pedir el video. La extension es .gif siempre —es lo que se sube—
-    aunque dentro venga un WEBP animado: Pillow lo abre por el contenido.
-    """
+def _ruta_gif(clave: str, ident: str) -> str:
+    """El original animado tal cual se subio, sin recodificar."""
     return os.path.join(_carpeta(clave), f"{ident}.gif")
+
+
+def _ruta_mp4(clave: str, ident: str) -> str:
+    """El animado ya recodificado, que es como se guarda desde ahora."""
+    return os.path.join(_carpeta(clave), f"{ident}.mp4")
+
+
+def _ruta_anim(clave: str, ident: str) -> str | None:
+    """El movimiento de esa imagen, en el formato en que este guardado."""
+    for ruta in (_ruta_mp4(clave, ident), _ruta_gif(clave, ident)):
+        if os.path.exists(ruta):
+            return ruta
+    return None
 
 
 def ruta_fondo(iso2: str, sentido: str = "envia") -> str | None:
@@ -650,8 +669,13 @@ def ruta_fondo(iso2: str, sentido: str = "envia") -> str | None:
     return _ruta_de(clave, activo["id"])
 
 
-def fondo_animado(iso2: str, sentido: str = "envia") -> str | None:
-    """Fichero animado del fondo ACTIVO, si ese se subio moviendose."""
+def _animado_activo(iso2: str, sentido: str = "envia") -> dict | None:
+    """El movimiento del fondo activo: su fichero, su cadencia y su largo.
+
+    La cadencia y el numero de cuadros se anotaron al subirlo y viven en el
+    indice. Se leen de ahi porque un MP4 no se puede preguntar sin ffprobe,
+    que no viene con el ffmpeg que trae imageio.
+    """
     if not iso2:
         return None
     clave = clave_imagen(iso2, sentido)
@@ -659,8 +683,10 @@ def fondo_animado(iso2: str, sentido: str = "envia") -> str | None:
     if not fondos:
         return None
     activo = next((f for f in fondos if f.get("activa")), fondos[0])
-    ruta = _ruta_gif(clave, activo["id"])
-    return ruta if os.path.exists(ruta) else None
+    ruta = _ruta_anim(clave, activo["id"])
+    if not ruta:
+        return None
+    return {"ruta": ruta, "fps": activo.get("fps"), "cuadros": activo.get("cuadros")}
 
 
 def guardar_fondo(iso2: str, datos: bytes, sentido: str = "envia",
@@ -687,18 +713,27 @@ def guardar_fondo(iso2: str, datos: bytes, sentido: str = "envia",
     ident = fondo_id or uuid.uuid4().hex[:12]
     _cubre(img, ANCHO, ALTO).save(_ruta_de(clave, ident), "JPEG", quality=92)
 
-    if animada:
-        # Sin recortar: los fotogramas se recortan al vuelo al pedir el video,
-        # asi que recortarlos tambien aqui seria perder calidad dos veces.
-        with open(_ruta_gif(clave, ident), "wb") as f:
-            f.write(datos)
-    else:
-        # Resubir una imagen quieta encima de una animada tiene que quitar el
-        # video: si no, se seguiria bajando el movimiento de la anterior.
+    # Resubir cualquier cosa encima tiene que llevarse el movimiento anterior:
+    # si no, se seguiria bajando el video de la imagen de antes.
+    for viejo in (_ruta_gif(clave, ident), _ruta_mp4(clave, ident)):
         try:
-            os.remove(_ruta_gif(clave, ident))
+            os.remove(viejo)
         except OSError:
             pass
+
+    cadencia = cuantos = None
+    if animada:
+        cadencia, cuantos = _cadencia_del_gif(datos)
+        programa = _ffmpeg()
+        if programa:
+            # Recodificado: pesa una fraccion y se ve igual o mejor. Sin
+            # recortar ni encoger, al tamano que vino.
+            _comprimir_animado(programa, datos, _ruta_mp4(clave, ident), cadencia)
+        else:
+            # Sin ffmpeg no hay con que recodificar: se guarda el GIF tal cual
+            # y todo lo demas funciona igual, solo ocupa mas.
+            with open(_ruta_gif(clave, ident), "wb") as f:
+                f.write(datos)
 
     entrada = next((f for f in lista if f["id"] == ident), None)
     if entrada:
@@ -713,6 +748,14 @@ def guardar_fondo(iso2: str, datos: bytes, sentido: str = "envia",
             "activa": not lista,
         }
         lista.append(entrada)
+
+    # La cadencia y el largo se anotan al subir porque despues no hay como
+    # preguntarselo a un MP4 sin ffprobe. Se van si la imagen deja de moverse.
+    entrada.pop("fps", None)
+    entrada.pop("cuadros", None)
+    if animada:
+        entrada["fps"] = round(cadencia, 3)
+        entrada["cuadros"] = cuantos
 
     _escribir_indice(clave, lista)
     return entrada
@@ -759,7 +802,8 @@ def borrar_fondo(iso2: str, sentido: str = "envia", ident: str = None) -> bool:
     if not entrada:
         return False
 
-    for fichero in (_ruta_de(clave, ident), _ruta_gif(clave, ident)):
+    for fichero in (_ruta_de(clave, ident), _ruta_gif(clave, ident),
+                    _ruta_mp4(clave, ident)):
         try:
             os.remove(fichero)
         except OSError:
@@ -869,32 +913,62 @@ def _capa_tabla(filas: list[dict], posicion: dict | None) -> Image.Image:
     return capa.resize((ANCHO_VIDEO, ALTO_VIDEO), Image.LANCZOS)
 
 
-def _cuadros_del_fondo(ruta: str, capa: Image.Image):
-    """Cada fotograma del fondo animado, ya con la tabla encima.
+def _comprimir_animado(programa: str, datos: bytes, destino: str, fps: float) -> None:
+    """Pasa el GIF recien subido a H.264, al mismo tamano que vino.
 
-    Se recorta igual que la imagen quieta —`_cubre`— para que el video y el
-    PNG encuadren la foto en el mismo sitio.
+    Es lo que se guarda en disco. Un GIF repite la paleta y los pixeles de
+    cada cuadro y no sabe mirar al cuadro anterior; H.264 si, y por eso cabe
+    en una fraccion. No se pierde nada visible: el GIF ya venia con 256
+    colores, que es su techo, y crf 20 queda por encima de eso.
+
+    Si algo fallara, se deja el GIF tal cual en su sitio: mejor ocupar de mas
+    que quedarse sin el movimiento.
     """
-    from PIL import ImageSequence
+    import subprocess
+    import tempfile
 
-    with Image.open(ruta) as animado:
-        for cuadro in ImageSequence.Iterator(animado):
-            espera = cuadro.info.get("duration") or animado.info.get("duration") or 100
-            fondo = _cubre(cuadro.convert("RGB"), ANCHO_VIDEO, ALTO_VIDEO)
-            yield Image.alpha_composite(fondo.convert("RGBA"), capa).convert("RGB"), espera
+    entrada = tempfile.NamedTemporaryFile(suffix=".gif", delete=False)
+    try:
+        entrada.write(datos)
+        entrada.close()
+        orden = [
+            programa, "-y", "-loglevel", "error",
+            "-i", entrada.name,
+            # H.264 no admite lados impares y un GIF puede traerlos.
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-r", f"{fps:.3f}",
+            "-an", "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            destino,
+        ]
+        hecho = subprocess.run(orden, capture_output=True, timeout=300)
+        if hecho.returncode != 0 or not os.path.exists(destino):
+            raise RuntimeError(hecho.stderr.decode("utf-8", "replace")[:300])
+    except Exception:
+        log.exception("[tasas] no se pudo comprimir el fondo animado; se guarda el GIF")
+        try:
+            os.remove(destino)
+        except OSError:
+            pass
+        with open(destino.replace(".mp4", ".gif"), "wb") as f:
+            f.write(datos)
+    finally:
+        try:
+            os.remove(entrada.name)
+        except OSError:
+            pass
 
 
-def _cadencia(ruta: str) -> tuple[float, int]:
-    """Cuadros por segundo del GIF y cuantos cuadros tiene.
+def _cadencia_del_gif(datos: bytes) -> tuple[float, int]:
+    """Cuadros por segundo y cuantos cuadros trae el GIF que se acaba de subir.
 
     El video va a cadencia fija y un GIF puede traer una espera distinta en
-    cada cuadro. Se usa la media: un GIF con esperas muy desiguales queda algo
-    mas suelto de tiempos, y es lo unico que se pierde.
+    cada cuadro. Se usa la media: un GIF de tiempos muy desiguales queda algo
+    mas suelto, y es lo unico que se pierde.
     """
     from PIL import ImageSequence
 
     esperas = []
-    with Image.open(ruta) as animado:
+    with Image.open(io.BytesIO(datos)) as animado:
         for cuadro in ImageSequence.Iterator(animado):
             esperas.append(cuadro.info.get("duration") or animado.info.get("duration") or 100)
     if not esperas:
@@ -904,6 +978,72 @@ def _cadencia(ruta: str) -> tuple[float, int]:
     return min(max(fps, 5.0), 30.0), len(esperas)
 
 
+def _cadencia_del_fichero(ruta: str) -> tuple[float, int]:
+    """Lo mismo, leyendo un GIF ya guardado.
+
+    Hace falta para los fondos que se subieron antes de que la cadencia se
+    anotara en el indice. Un MP4 no pasa por aqui: el suyo esta anotado.
+    """
+    with open(ruta, "rb") as f:
+        return _cadencia_del_gif(f.read())
+
+
+def _cuadros_del_fondo(ruta: str, capa: Image.Image):
+    """Cada fotograma del fondo animado, ya recortado y con la tabla encima.
+
+    De un MP4 los saca ffmpeg, que ademas recorta y escala por el camino —en C
+    y de una pasada—, asi que aqui solo queda pegar la tabla. De un GIF los
+    saca Pillow, que es lo unico que hay cuando no existe ffmpeg.
+
+    El recorte es el mismo que el de la imagen quieta, `_cubre`: llenar sin
+    deformar y dejar el corte un tercio por arriba, para que el video y el PNG
+    encuadren la foto igual.
+    """
+    programa = _ffmpeg() if ruta.endswith(".mp4") else None
+    if programa:
+        yield from _cuadros_con_ffmpeg(programa, ruta, capa)
+        return
+
+    from PIL import ImageSequence
+
+    with Image.open(ruta) as animado:
+        for cuadro in ImageSequence.Iterator(animado):
+            fondo = _cubre(cuadro.convert("RGB"), ANCHO_VIDEO, ALTO_VIDEO)
+            yield Image.alpha_composite(fondo.convert("RGBA"), capa).convert("RGB")
+
+
+def _cuadros_con_ffmpeg(programa: str, ruta: str, capa: Image.Image):
+    """Los fotogramas en crudo, ya al tamano del video."""
+    import subprocess
+
+    # Mismo encuadre que `_cubre`: agrandar hasta cubrir y cortar centrado a lo
+    # ancho y a un tercio por arriba.
+    filtro = (
+        f"scale={ANCHO_VIDEO}:{ALTO_VIDEO}:force_original_aspect_ratio=increase,"
+        f"crop={ANCHO_VIDEO}:{ALTO_VIDEO}:(iw-{ANCHO_VIDEO})/2:(ih-{ALTO_VIDEO})/3"
+    )
+    orden = [programa, "-loglevel", "error", "-i", ruta, "-vf", filtro,
+             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    proceso = subprocess.Popen(orden, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL)
+    tam = ANCHO_VIDEO * ALTO_VIDEO * 3
+    try:
+        while True:
+            crudo = proceso.stdout.read(tam)
+            if len(crudo) < tam:
+                break
+            fondo = Image.frombytes("RGB", (ANCHO_VIDEO, ALTO_VIDEO), crudo)
+            yield Image.alpha_composite(fondo.convert("RGBA"), capa).convert("RGB")
+    finally:
+        try:
+            proceso.stdout.close()
+        except OSError:
+            pass
+        if proceso.poll() is None:
+            proceso.kill()
+        proceso.wait(timeout=10)
+
+
 def generar_video(origen: dict, filas: list[dict], posicion: dict | None = None,
                   sentido: str = "envia") -> tuple[bytes, str]:
     """El cartel en movimiento. Devuelve (bytes, extension): mp4, o gif.
@@ -911,14 +1051,19 @@ def generar_video(origen: dict, filas: list[dict], posicion: dict | None = None,
     Pide que el fondo activo del pais se haya subido animado; si no, no hay
     nada que mover y se avisa en vez de devolver un video de un solo cuadro.
     """
-    ruta = fondo_animado(origen.get("iso2", ""), sentido)
-    if not ruta:
+    animado = _animado_activo(origen.get("iso2", ""), sentido)
+    if not animado:
         raise ValueError("Ese cartel no tiene un fondo animado: sube un GIF")
 
-    capa = _capa_tabla(filas, posicion)
-    fps, cuantos = _cadencia(ruta)
+    ruta = animado["ruta"]
+    fps, cuantos = animado["fps"], animado["cuadros"]
+    if not fps or not cuantos:
+        # Subido antes de que la cadencia se anotara: se mira el fichero.
+        fps, cuantos = _cadencia_del_fichero(ruta)
     if not cuantos:
-        raise ValueError("Ese GIF no tiene fotogramas que se puedan leer")
+        raise ValueError("Ese fondo no tiene fotogramas que se puedan leer")
+
+    capa = _capa_tabla(filas, posicion)
 
     # Vueltas al bucle hasta llegar al minimo, sin pasarse del tope.
     vueltas = max(1, int((DURACION_MINIMA * fps) // cuantos) + 1)
@@ -927,7 +1072,7 @@ def generar_video(origen: dict, filas: list[dict], posicion: dict | None = None,
     programa = _ffmpeg()
     if programa:
         return _a_mp4(programa, ruta, capa, fps, vueltas), "mp4"
-    return _a_gif(ruta, capa, vueltas), "gif"
+    return _a_gif(ruta, capa, vueltas, fps), "gif"
 
 
 def _a_mp4(programa: str, ruta: str, capa: Image.Image,
@@ -959,7 +1104,7 @@ def _a_mp4(programa: str, ruta: str, capa: Image.Image,
     try:
         escritos = 0
         for _ in range(vueltas):
-            for cuadro, _espera in _cuadros_del_fondo(ruta, capa):
+            for cuadro in _cuadros_del_fondo(ruta, capa):
                 if escritos >= MAX_CUADROS:
                     break
                 proceso.stdin.write(cuadro.tobytes())
@@ -986,19 +1131,21 @@ def _a_mp4(programa: str, ruta: str, capa: Image.Image,
             pass
 
 
-def _a_gif(ruta: str, capa: Image.Image, vueltas: int) -> bytes:
+def _a_gif(ruta: str, capa: Image.Image, vueltas: int, fps: float) -> bytes:
     """Reserva para cuando no hay ffmpeg. Se arma entero en memoria."""
-    cuadros, esperas = [], []
+    cuadros = []
     for _ in range(max(1, min(vueltas, 2))):
-        for cuadro, espera in _cuadros_del_fondo(ruta, capa):
+        for cuadro in _cuadros_del_fondo(ruta, capa):
             if len(cuadros) >= MAX_CUADROS_GIF:
                 break
             cuadros.append(cuadro.convert("P", palette=Image.ADAPTIVE, colors=256))
-            esperas.append(espera)
     if not cuadros:
-        raise ValueError("Ese GIF no tiene fotogramas que se puedan leer")
+        raise ValueError("Ese fondo no tiene fotogramas que se puedan leer")
 
+    # Espera igual para todos, sacada de la cadencia: la de cada cuadro se
+    # perdio al recortarlos, y un GIF de tiempos desiguales ya se promediaba.
+    espera = max(int(round(1000 / max(fps, 1))), 20)
     buffer = io.BytesIO()
     cuadros[0].save(buffer, "GIF", save_all=True, append_images=cuadros[1:],
-                    duration=esperas, loop=0, optimize=True, disposal=2)
+                    duration=espera, loop=0, optimize=True, disposal=2)
     return buffer.getvalue()
