@@ -1702,18 +1702,22 @@ function MiniaturaFondo({ pais, sentido, fondoId, revision, ancho = 30, redondeo
 
 // Barra de subida de una imagen.
 //
-// Dos tramos: mientras viaja el fichero, el porcentaje real que da el
-// navegador; cuando llega al 100% todavía falta que el servidor la recorte y
-// la guarde, y una barra llena y quieta ahí parece colgada. Por eso ese tramo
-// late y dice que se está procesando.
-function BarraSubida({ progreso }) {
-  const procesando = progreso >= 100
+// Dos tramos. Mientras viaja el fichero, el porcentaje real que da el
+// navegador, repartido sobre el primer 70% de la barra. Cuando acaba de
+// viajar todavía falta lo que tarda el servidor —recortar, y en un GIF
+// animado recodificarlo entero, que son quince o veinte segundos— así que el
+// tramo que queda avanza solo con el tiempo estimado, en vez de dejar la
+// barra llena y quieta, que parece colgada.
+//
+// El 98% es el tope de ese segundo tramo: el 100% lo pone la respuesta del
+// servidor, que es lo único que de verdad sabe cuándo ha terminado.
+function BarraSubida({ progreso, procesando }) {
   return (
     <div style={{ width: '100%' }}>
       <style>{`@keyframes barra-late { 0%,100% { opacity: 1 } 50% { opacity: .45 } }`}</style>
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
         <span style={{ fontSize: 12, fontWeight: 700, color: '#38bdf8' }}>
-          {procesando ? 'Procesando imagen…' : 'Subiendo…'}
+          {procesando ? 'Comprimiendo y guardando…' : 'Subiendo…'}
         </span>
         <span style={{ fontSize: 12, fontWeight: 700, color: '#c3d2ee', fontVariantNumeric: 'tabular-nums' }}>
           {Math.min(100, Math.round(progreso || 0))}%
@@ -1740,6 +1744,7 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
   const [subiendo, setSubiendo] = useState(false)
   // Porcentaje de la subida en curso, de 0 a 100.
   const [progreso, setProgreso] = useState(0)
+  const [procesando, setProcesando] = useState(false)
   const [error, setError] = useState('')
   const [mensaje, setMensaje] = useState('')
   const [pos, setPos] = useState(null)
@@ -1875,9 +1880,28 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
     // barra no sabía en qué categoría pintarse.
     setDestino(cual)
     setProgreso(0)
+    setProcesando(false)
     setSubiendo(true); setError('')
     const cuerpo = new FormData()
     cuerpo.append('file', archivo)
+
+    // Lo que va a tardar el servidor una vez tenga el fichero. Un GIF hay que
+    // recodificarlo entero: medido, un segundo y pico por MB. Una foto quieta
+    // solo se recorta y se guarda, que es inmediato.
+    const animado = /\.(gif|webp)$/i.test(archivo.name || '') || /gif/.test(archivo.type || '')
+    const espera = animado ? Math.max(5, (archivo.size / 1048576) * 1.2) : 1.5
+    let reloj = null
+    const arrancaProceso = () => {
+      if (reloj) return
+      setProcesando(true)
+      const desde = Date.now()
+      reloj = setInterval(() => {
+        // Se va frenando al acercarse al tope: si tarda más de lo estimado la
+        // barra sigue avanzando un poco en vez de clavarse.
+        const parte = Math.min((Date.now() - desde) / (espera * 1000), 1)
+        setProgreso(70 + 28 * (1 - Math.pow(1 - parte, 2.2)))
+      }, 150)
+    }
     try {
       const existente = (editor?.fondos || []).find(f => f.id === cual)
       await api.post('/admin/commissions/imagen/fondo', cuerpo, {
@@ -1887,9 +1911,15 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
           ...(existente ? { fondo_id: existente.id } : {}),
         },
         onUploadProgress: (ev) => {
-          if (ev.total) setProgreso(ev.loaded / ev.total * 100)
+          if (!ev.total) return
+          // El viaje del fichero ocupa los primeros 70 puntos; el resto es del
+          // servidor, que es donde está el rato largo.
+          setProgreso(ev.loaded / ev.total * 70)
+          if (ev.loaded >= ev.total) arrancaProceso()
         },
       })
+      clearInterval(reloj)
+      setProgreso(100)
       setRevision(n => n + 1)
       if (!existente) setTituloNuevo('')
       const antes = (editor?.fondos || []).map(f => f.id)
@@ -1902,7 +1932,9 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
     } catch (e) {
       setError(await detalleDeError(e, 'No se pudo subir la imagen'))
     } finally {
+      clearInterval(reloj)
       setSubiendo(false)
+      setProcesando(false)
       setDestino(null)
       setProgreso(0)
       if (ficheroRef.current) ficheroRef.current.value = ''
@@ -2068,7 +2100,7 @@ function ImagenDeTasas({ origen, sentido = 'envia' }) {
           transition: 'background .15s, border-color .15s, opacity .15s',
         }}>
         {subiendoAqui ? (
-          <BarraSubida progreso={progreso} />
+          <BarraSubida progreso={progreso} procesando={procesando} />
         ) : (
           <>
             <p style={{ margin: 0, fontSize: 12.5, fontWeight: 700, color: aqui ? '#38bdf8' : '#c3d2ee' }}>
